@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Papan Skor Cerdas Cermat</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@500;600;700&family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <?!= include('Style'); ?>
+</head>
+<body>
+
+<div id="app" class="app locked">
+
+  <!-- ===== HEADER ===== -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">🏆</div>
+      <div class="brand-text">
+        <h1>PAPAN SKOR CERDAS CERMAT</h1>
+        <p id="matchName">Memuat…</p>
+      </div>
+    </div>
+    <div class="status-group">
+      <span id="matchStatus" class="chip">—</span>
+      <span id="matchClock" class="chip hidden"></span>
+      <span id="syncDot" class="sync-dot" title="Menyambung…"></span>
+    </div>
+    <nav class="toolbar">
+      <button id="btnSound" class="tb-btn" title="Suara ON/OFF">🔊</button>
+      <button id="btnHistory" class="tb-btn">📜 Riwayat</button>
+      <button id="btnSettings" class="tb-btn op-only">⚙️ Pengaturan</button>
+      <button id="btnTimerMode" class="tb-btn">⏱ Mode Timer</button>
+      <button id="btnLock" class="tb-btn gold">🔒 Operator</button>
+      <button id="btnFull" class="tb-btn">⛶ Layar Penuh</button>
+    </nav>
+  </header>
+
+  <div id="overBanner" class="over-banner hidden"></div>
+
+  <!-- ===== TIMER ===== -->
+  <section class="timer-panel" id="timerPanel">
+    <div class="timer-main">
+      <div class="timer-label">WAKTU · <span id="timerState">SIAP</span></div>
+      <div id="timerDisplay" class="timer-display idle">00:00</div>
+    </div>
+
+    <div class="timer-ctrl op-only">
+      <div class="time-set">
+        <input id="tMin" class="time-input" type="text" inputmode="numeric" maxlength="2" value="01" aria-label="Menit">
+        <span class="colon">:</span>
+        <input id="tSec" class="time-input" type="text" inputmode="numeric" maxlength="2" value="00" aria-label="Detik">
+        <button id="tSet" class="btn btn-ghost">ATUR</button>
+      </div>
+      <div class="time-btns">
+        <button id="tStart" class="btn btn-green">▶ START</button>
+        <button id="tPause" class="btn btn-gold">⏸ PAUSE</button>
+        <button id="tResume" class="btn btn-green">⏯ RESUME</button>
+        <button id="tReset" class="btn btn-red">↺ RESET</button>
+        <button id="tMinus" class="btn btn-ghost">−10 DETIK</button>
+        <button id="tPlus" class="btn btn-ghost">+10 DETIK</button>
+      </div>
+    </div>
+
+    <div class="timer-extra">
+      <button id="btnTimerSound" class="tb-btn">🔊</button>
+      <button id="btnTimerExit" class="tb-btn gold">✕ Keluar Mode Timer</button>
+    </div>
+  </section>
+
+  <!-- ===== PAPAN SKOR (3 KELOMPOK) ===== -->
+  <main id="board" class="board"></main>
+
+  <footer class="foot">
+    <span class="op-hint">Tekan <b>🔒 Operator</b> lalu masukkan PIN untuk membuka tombol penilaian.</span>
+    <span>Skor tersimpan di Google Sheets · tampil otomatis di semua layar</span>
+  </footer>
+</div>
+
+<!-- ===== MODAL: PIN ===== -->
+<div id="pinModal" class="modal-back">
+  <div class="modal narrow">
+    <h3>🔐 MODE OPERATOR</h3>
+    <p class="muted">Masukkan PIN operator untuk mengubah skor dan mengendalikan timer.</p>
+    <div class="field">
+      <input id="pinInput" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="PIN operator">
+    </div>
+    <div id="pinErr" class="err"></div>
+    <div class="actions">
+      <button class="btn btn-ghost" data-close="pinModal">Batal</button>
+      <button id="pinOk" class="btn btn-gold">Buka Kontrol</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== MODAL: TARUHAN ===== -->
+<div id="wagerModal" class="modal-back">
+  <div class="modal">
+    <h3>🎯 TARUHAN NILAI</h3>
+
+    <div class="field">
+      <label>Kelompok yang bertaruh</label>
+      <div id="wagerGroups" class="chips"></div>
+    </div>
+
+    <div class="field">
+      <label for="wagerAmount">Nominal taruhan (poin)</label>
+      <input id="wagerAmount" type="text" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="Ketik nominal, mis. 15">
+      <div id="wagerQuick" class="chips small"></div>
+    </div>
+
+    <div class="field">
+      <label>Hasil taruhan</label>
+      <div id="wagerOutcome" class="outcome">
+        <button type="button" data-hasil="BENAR" class="o-win">✔ BENAR / MENANG</button>
+        <button type="button" data-hasil="SALAH" class="o-lose">✖ SALAH / KALAH</button>
+        <button type="button" data-hasil="BATAL" class="o-void">⊘ BATAL</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="wagerNote">Keterangan (opsional)</label>
+      <input id="wagerNote" type="text" maxlength="120" placeholder="Mis. Soal rebutan nomor 7">
+    </div>
+
+    <div id="wagerPreview" class="preview"></div>
+    <div id="wagerErr" class="err"></div>
+
+    <div class="actions">
+      <button class="btn btn-ghost" data-close="wagerModal">Tutup</button>
+      <button id="wagerOk" class="btn btn-gold">PROSES TARUHAN</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== MODAL: RIWAYAT ===== -->
+<div id="historyModal" class="modal-back">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3>📜 RIWAYAT PENILAIAN</h3>
+      <div>
+        <button id="histRefresh" class="btn btn-ghost">↻ Muat Ulang</button>
+        <button class="btn btn-gold" data-close="historyModal">Tutup</button>
+      </div>
+    </div>
+    <p class="muted">100 transaksi terakhir. Seluruh riwayat tersimpan permanen di sheet <b>RIWAYAT_SKOR</b>.</p>
+    <div class="table-wrap">
+      <table class="hist">
+        <thead>
+          <tr><th>Waktu</th><th>Kelompok</th><th>Jenis</th><th class="num">Nominal</th><th class="num">Sebelum</th><th class="num">Sesudah</th><th>Keterangan</th></tr>
+        </thead>
+        <tbody id="histBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ===== MODAL: PENGATURAN ===== -->
+<div id="settingsModal" class="modal-back">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3>⚙️ PENGATURAN</h3>
+      <button class="btn btn-ghost" data-close="settingsModal">Tutup</button>
+    </div>
+
+    <div class="sec">
+      <h4>Pertandingan &amp; Kelompok</h4>
+      <div class="field"><label for="setMatch">Nama pertandingan</label><input id="setMatch" type="text" maxlength="60"></div>
+      <div class="grid3">
+        <div class="field"><label for="setName1">Nama Kelompok 1</label><input id="setName1" type="text" maxlength="30"></div>
+        <div class="field"><label for="setName2">Nama Kelompok 2</label><input id="setName2" type="text" maxlength="30"></div>
+        <div class="field"><label for="setName3">Nama Kelompok 3</label><input id="setName3" type="text" maxlength="30"></div>
+      </div>
+      <div class="grid3">
+        <div class="field"><label for="setInit1">Skor awal Kelompok 1</label><input id="setInit1" type="number" step="1"></div>
+        <div class="field"><label for="setInit2">Skor awal Kelompok 2</label><input id="setInit2" type="number" step="1"></div>
+        <div class="field"><label for="setInit3">Skor awal Kelompok 3</label><input id="setInit3" type="number" step="1"></div>
+      </div>
+      <button id="btnApplyInit" class="btn btn-ghost">Terapkan skor awal ke skor sekarang</button>
+    </div>
+
+    <div class="sec">
+      <h4>Timer, Durasi &amp; Suara</h4>
+      <div class="grid3">
+        <div class="field">
+          <label>Waktu timer bawaan (menit : detik)</label>
+          <div class="inline">
+            <input id="setTMin" type="number" min="0" max="99" step="1">
+            <span class="colon">:</span>
+            <input id="setTSec" type="number" min="0" max="59" step="1">
+          </div>
+        </div>
+        <div class="field"><label for="setDur">Durasi permainan (menit, 0 = tanpa batas)</label><input id="setDur" type="number" min="0" max="600" step="1"></div>
+        <div class="field"><label class="check"><input id="setSound" type="checkbox"> Suara aktif (bawaan)</label></div>
+      </div>
+      <button id="btnSaveSettings" class="btn btn-gold">💾 Simpan Pengaturan</button>
+    </div>
+
+    <div class="sec">
+      <h4>Ganti PIN Operator</h4>
+      <div class="grid3">
+        <div class="field"><label for="pinOld">PIN lama</label><input id="pinOld" type="password" inputmode="numeric" maxlength="12" autocomplete="off"></div>
+        <div class="field"><label for="pinNew">PIN baru (4-8 angka)</label><input id="pinNew" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></div>
+        <div class="field"><label for="pinNew2">Ulangi PIN baru</label><input id="pinNew2" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></div>
+      </div>
+      <button id="btnChangePin" class="btn btn-ghost">Ganti PIN</button>
+    </div>
+
+    <div class="sec danger">
+      <h4>Zona Tindakan Penting</h4>
+      <div class="actions left">
+        <button id="btnResetScores" class="btn btn-red">Reset Semua Skor ke 0</button>
+        <button id="btnEndMatch" class="btn btn-red">Akhiri Pertandingan</button>
+        <button id="btnNewMatch" class="btn btn-green">Mulai Pertandingan Baru</button>
+      </div>
+      <p class="muted">Semua tindakan ini meminta konfirmasi dan tercatat di riwayat.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ===== MODAL: KONFIRMASI / INPUT ===== -->
+<div id="dlg" class="modal-back top">
+  <div class="modal narrow">
+    <h3 id="dlgTitle">Konfirmasi</h3>
+    <div id="dlgBody" class="dlg-body"></div>
+    <div class="field"><input id="dlgInput" class="hidden" type="text"></div>
+    <div class="actions">
+      <button id="dlgCancel" class="btn btn-ghost">Batal</button>
+      <button id="dlgOk" class="btn btn-gold">Ya, Lanjutkan</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+<div id="alarmFx" class="alarm-fx"></div>
+<div id="loading" class="loading"><div class="spinner"></div><p>Memuat papan skor…</p></div>
+
+<script>window.APP_MODE = '<?= mode ?>';</script>
+<?!= include('Script'); ?>
+</body>
+</html>

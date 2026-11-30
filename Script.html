@@ -1,0 +1,891 @@
+<script>
+(function () {
+  'use strict';
+
+  /* ============================================================
+   *  KONFIGURASI & STATE
+   * ============================================================ */
+  var VIEW_ONLY = (window.APP_MODE === 'tampil');
+  var POLL_MS = 3000;
+  var QUICK_WAGER = [5, 10, 15, 20, 25, 50];
+  var GROUP_IDS = ['K1', 'K2', 'K3'];
+  var MAX_NOMINAL = 100000;
+
+  var state = { groups: [], settings: null, timer: null, history: [], offset: 0 };
+  var pin = '';
+  var shown = {};                 // skor yang sedang ditampilkan per kelompok
+  var pending = 0, queue = Promise.resolve(), writeVersion = 0;
+  var refreshing = false, firstLoad = true, syncFailed = false;
+  var timerBusy = false, timerDirty = false, lastEff = '', alarmedFor = 0, lastTickSec = -1;
+  var historyOpen = false;
+  var soundOn = true, audioCtx = null, fsTimerFlag = false;
+  var bestRtt = 1e9, offsetAt = 0;
+  var pinThen = null, dlgCancelFn = null;
+  var wager = { gid: 'K1', hasil: null };
+
+  /* ============================================================
+   *  UTILITAS
+   * ============================================================ */
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtMS(ms) {
+    var s = Math.ceil(ms / 1000);
+    return pad2(Math.floor(s / 60)) + ':' + pad2(s % 60);
+  }
+  function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* abaikan */ } }
+  function ssGet(k) { try { return window.sessionStorage.getItem(k); } catch (e) { return null; } }
+  function ssSet(k, v) { try { window.sessionStorage.setItem(k, v); } catch (e) { /* abaikan */ } }
+  function ssDel(k) { try { window.sessionStorage.removeItem(k); } catch (e) { /* abaikan */ } }
+  function newTrx() { return ('T' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)).toUpperCase(); }
+  function find(gid) {
+    for (var i = 0; i < state.groups.length; i++) if (state.groups[i].id === gid) return state.groups[i];
+    return null;
+  }
+  function isOver() { return !!(state.settings && state.settings.status === 'SELESAI'); }
+
+  function toast(msg, type, ms) {
+    var box = $('toasts');
+    var el = document.createElement('div');
+    el.className = 'toast ' + (type || 'info');
+    el.textContent = msg;
+    box.appendChild(el);
+    while (box.children.length > 4) box.removeChild(box.firstChild);
+    setTimeout(function () {
+      el.classList.add('out');
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 320);
+    }, ms || (type === 'error' ? 5000 : 2000));
+  }
+
+  /* ============================================================
+   *  KOMUNIKASI KE BACKEND (google.script.run)
+   * ============================================================ */
+  function call(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var t0 = Date.now();
+    return new Promise(function (resolve, reject) {
+      var r = google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && typeof res.serverNow === 'number') {
+            var t1 = Date.now(), rtt = t1 - t0;
+            if (rtt <= bestRtt || t1 - offsetAt > 60000) {
+              state.offset = res.serverNow - (t0 + t1) / 2;
+              bestRtt = rtt; offsetAt = t1;
+            }
+          }
+          if (res && res.ok === false) {
+            var e = new Error(res.error || 'Terjadi kesalahan.');
+            e.code = res.code;
+            reject(e);
+          } else {
+            resolve(res);
+          }
+        })
+        .withFailureHandler(function (err) {
+          reject(new Error(err && err.message ? err.message : 'Koneksi ke server gagal.'));
+        });
+      r[name].apply(r, args);
+    });
+  }
+
+  /** Semua penulisan skor/pengaturan masuk antrean agar berurutan. */
+  function enqueue(task) {
+    pending++; writeVersion++;
+    var run = queue.then(task);
+    queue = run.then(done, done);
+    function done() { pending--; writeVersion++; }
+    return run;
+  }
+
+  function writeCall(name, args, okMsg) {
+    return enqueue(function () { return call.apply(null, [name].concat(args)); }).then(
+      function (res) {
+        if (pending === 0) applyState(res);
+        if (okMsg) toast(okMsg, 'success');
+        return res;
+      },
+      function (err) {
+        handleError(err);
+        if (pending === 0) refresh();
+        throw err;
+      }
+    );
+  }
+
+  function handleError(err) {
+    if (err && (err.code === 'PIN')) {
+      pin = ''; ssDel('cc_pin'); setLocked(true);
+    }
+    toast((err && err.message) || 'Terjadi kesalahan.', 'error');
+  }
+
+  function applyState(res) {
+    if (!res) return;
+    if (res.groups) state.groups = res.groups;
+    if (res.settings) state.settings = res.settings;
+    if (res.timer && !timerBusy) state.timer = res.timer;
+    if (res.history) { state.history = res.history; if (historyOpen) renderHistory(); }
+    if (firstLoad && res.settings) {
+      var ls = lsGet('cc_sound');
+      soundOn = (ls === null) ? !!res.settings.suara : (ls === '1');
+      updateSoundButtons();
+    }
+    renderAll();
+    if (firstLoad && res.groups) {
+      firstLoad = false;
+      $('loading').classList.add('done');
+    }
+  }
+
+  function setSync(ok, msg) {
+    var d = $('syncDot');
+    d.className = 'sync-dot ' + (ok ? 'ok' : 'bad');
+    d.title = ok ? 'Tersambung · sinkron otomatis tiap ' + (POLL_MS / 1000) + ' detik' : ('Terputus: ' + (msg || ''));
+    if (!ok && !syncFailed) toast('Koneksi ke server terputus. Mencoba lagi…', 'error');
+    if (ok && syncFailed) toast('Koneksi pulih.', 'success');
+    syncFailed = !ok;
+  }
+
+  function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    var v = writeVersion;
+    call('getState', historyOpen).then(function (res) {
+      setSync(true);
+      if (pending > 0 || v !== writeVersion) return;   // ada penulisan berjalan: hasil ini basi
+      applyState(res);
+    }).catch(function (err) {
+      setSync(false, err.message);
+    }).then(function () { refreshing = false; });
+  }
+
+  /* ============================================================
+   *  SUARA (Web Audio, tanpa file eksternal)
+   * ============================================================ */
+  function ac() {
+    if (!audioCtx) {
+      var C = window.AudioContext || window.webkitAudioContext;
+      if (C) { try { audioCtx = new C(); } catch (e) { audioCtx = null; } }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    return audioCtx;
+  }
+  function tone(freq, dur, type, vol, delay) {
+    if (!soundOn) return;
+    var c = ac(); if (!c) return;
+    var t = c.currentTime + (delay || 0);
+    var o = c.createOscillator(), g = c.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol || 0.2, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(c.destination);
+    o.start(t); o.stop(t + dur + 0.03);
+  }
+  var sfx = {
+    up: function () { tone(660, 0.12, 'triangle', 0.25); tone(880, 0.2, 'triangle', 0.25, 0.1); },
+    down: function () { tone(440, 0.15, 'sawtooth', 0.15); tone(300, 0.25, 'sawtooth', 0.15, 0.12); },
+    tick: function () { tone(1000, 0.07, 'square', 0.12); },
+    alarm: function () { for (var i = 0; i < 4; i++) { tone(520, 0.38, 'square', 0.28, i * 0.55); tone(780, 0.38, 'square', 0.2, i * 0.55); } }
+  };
+  function updateSoundButtons() {
+    var t = soundOn ? '🔊' : '🔇';
+    $('btnSound').textContent = t;
+    $('btnTimerSound').textContent = t + (soundOn ? ' Suara ON' : ' Suara OFF');
+  }
+  function toggleSound() {
+    soundOn = !soundOn;
+    lsSet('cc_sound', soundOn ? '1' : '0');
+    updateSoundButtons();
+    if (soundOn) sfx.up();
+    toast(soundOn ? 'Suara ON' : 'Suara OFF', 'info', 1200);
+  }
+
+  /* ============================================================
+   *  RENDER: HEADER & KARTU KELOMPOK
+   * ============================================================ */
+  function leaderInfo(groups) {
+    if (!groups.length) return { type: 'none', ids: [] };
+    var allZero = groups.every(function (g) { return g.skor === 0; });
+    if (allZero) return { type: 'none', ids: [] };
+    var max = -Infinity;
+    groups.forEach(function (g) { if (g.skor > max) max = g.skor; });
+    var tops = groups.filter(function (g) { return g.skor === max; });
+    return { type: tops.length === 1 ? 'leader' : 'tie', ids: tops.map(function (g) { return g.id; }), tops: tops };
+  }
+
+  function buildCards() {
+    var html = '';
+    GROUP_IDS.forEach(function (id, i) {
+      html += '<article class="card" id="card-' + id + '" data-id="' + id + '">' +
+        '<div class="badge">KELOMPOK ' + (i + 1) + '</div>' +
+        '<div class="rank-tag"></div>' +
+        '<h2 class="team-name"><span class="name-text">Kelompok ' + (i + 1) + '</span>' +
+        '<button class="edit-name op-only" data-rename="1" title="Ubah nama">✎</button></h2>' +
+        '<div class="score-wrap"><div class="score">0</div></div>' +
+        '<div class="delta"></div>' +
+        '<div class="controls op-only">' +
+        '<div class="pad">' + [1, 5, 10].map(function (n) { return '<button class="plus" data-delta="' + n + '">+' + n + '</button>'; }).join('') + '</div>' +
+        '<div class="pad">' + [1, 5, 10].map(function (n) { return '<button class="minus" data-delta="-' + n + '">-' + n + '</button>'; }).join('') + '</div>' +
+        '<button class="wager-btn" data-wager="1">🎯 TARUHAN</button>' +
+        '</div></article>';
+    });
+    $('board').innerHTML = html;
+  }
+
+  function renderHeader() {
+    var s = state.settings; if (!s) return;
+    $('matchName').textContent = s.namaPertandingan || 'Cerdas Cermat';
+    var over = s.status === 'SELESAI';
+    var chip = $('matchStatus');
+    chip.textContent = over ? 'SELESAI' : 'BERJALAN';
+    chip.className = 'chip ' + (over ? 'gold' : 'green');
+    $('app').classList.toggle('match-over', over);
+    var b = $('overBanner');
+    b.classList.toggle('hidden', !over);
+    if (over) {
+      var info = leaderInfo(state.groups);
+      var extra = info.type === 'leader' ? ' — JUARA: ' + info.tops[0].nama.toUpperCase()
+        : (info.type === 'tie' ? ' — HASIL SERI' : '');
+      b.textContent = '🏁 PERTANDINGAN SELESAI' + extra;
+    }
+  }
+
+  function setScoreText(card, v) { card.querySelector('.score').textContent = v; }
+
+  function animateNumber(el, from, to) {
+    if (el._raf) cancelAnimationFrame(el._raf);
+    var start = null, dur = Math.min(900, 300 + Math.abs(to - from) * 30);
+    function step(ts) {
+      if (start === null) start = ts;
+      var p = Math.min(1, (ts - start) / dur), e = 1 - Math.pow(1 - p, 3);
+      el.textContent = p < 1 ? Math.round(from + (to - from) * e) : to;
+      if (p < 1) el._raf = requestAnimationFrame(step);
+    }
+    el._raf = requestAnimationFrame(step);
+    el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump');
+  }
+
+  function popup(card, text, cls) {
+    var p = document.createElement('div');
+    p.className = 'pop ' + cls; p.textContent = text;
+    card.appendChild(p);
+    setTimeout(function () { if (p.parentNode) p.parentNode.removeChild(p); }, 1300);
+  }
+
+  function updateScore(g, card) {
+    var prev = shown[g.id];
+    if (prev === undefined) { shown[g.id] = g.skor; setScoreText(card, g.skor); return; }
+    if (prev === g.skor) return;
+    var d = g.skor - prev, cls = d > 0 ? 'up' : 'down';
+    shown[g.id] = g.skor;
+    animateNumber(card.querySelector('.score'), prev, g.skor);
+    card.classList.remove('flash-up', 'flash-down'); void card.offsetWidth;
+    card.classList.add(d > 0 ? 'flash-up' : 'flash-down');
+    var el = card.querySelector('.delta');
+    el.className = 'delta ' + cls;
+    el.textContent = (d > 0 ? '▲ +' : '▼ -') + Math.abs(d);
+    popup(card, (d > 0 ? '+' : '-') + Math.abs(d) + ' POINTS', cls);
+    if (d > 0) sfx.up(); else sfx.down();
+  }
+
+  function renderCards() {
+    var info = leaderInfo(state.groups), over = isOver();
+    state.groups.forEach(function (g) {
+      var card = $('card-' + g.id); if (!card) return;
+      card.querySelector('.name-text').textContent = g.nama;
+      var isLeader = info.type === 'leader' && info.ids.indexOf(g.id) >= 0;
+      var isTie = info.type === 'tie' && info.ids.indexOf(g.id) >= 0;
+      card.classList.toggle('leader', isLeader);
+      card.classList.toggle('tie', isTie);
+      var html = isLeader ? '<span class="tag gold">' + (over ? '🏆 JUARA' : '👑 JUARA SEMENTARA') + '</span>'
+        : (isTie ? '<span class="tag tie">⚖ SERI</span>' : '');
+      var tag = card.querySelector('.rank-tag');
+      if (tag.innerHTML !== html) tag.innerHTML = html;
+      updateScore(g, card);
+    });
+  }
+
+  function renderAll() {
+    renderCards();
+    renderHeader();
+    renderTimerButtons();
+    tickTimer();
+  }
+
+  /* ============================================================
+   *  AKSI PENILAIAN
+   * ============================================================ */
+  function doDelta(gid, delta) {
+    if (isOver()) { toast('Pertandingan sudah berakhir.', 'error'); return; }
+    var g = find(gid); if (!g) return;
+    g.skor += delta;                       // tampil langsung (optimistis)
+    renderCards();
+    toast((delta > 0 ? '+' : '') + delta + ' POINTS · ' + g.nama, delta > 0 ? 'success' : 'warn', 1500);
+    writeCall('changeScore', [pin, gid, delta, newTrx()]).catch(function () { /* sudah ditangani */ });
+  }
+
+  function renameGroup(gid) {
+    var g = find(gid); if (!g) return;
+    dialog({ title: 'Ubah Nama Kelompok', text: 'Masukkan nama baru (maks. 30 karakter):', input: g.nama, maxLength: 30, okText: 'Simpan' })
+      .then(function (r) {
+        if (!r.ok) return;
+        var name = r.value.trim();
+        if (!name) { toast('Nama tidak boleh kosong.', 'error'); return; }
+        writeCall('renameGroup', [pin, gid, name], 'Nama kelompok diubah').catch(function () {});
+      });
+  }
+
+  /* ============================================================
+   *  TARUHAN
+   * ============================================================ */
+  function openWager(gid) {
+    if (isOver()) { toast('Pertandingan sudah berakhir.', 'error'); return; }
+    wager = { gid: gid || 'K1', hasil: null };
+    $('wagerAmount').value = ''; $('wagerNote').value = ''; $('wagerErr').textContent = '';
+    renderWager();
+    openModal('wagerModal');
+  }
+
+  function wagerAmountVal() {
+    var v = $('wagerAmount').value.trim();
+    return /^\d+$/.test(v) ? parseInt(v, 10) : NaN;
+  }
+
+  function renderWager() {
+    $('wagerGroups').innerHTML = state.groups.map(function (g) {
+      return '<button type="button" data-gid="' + g.id + '" class="' + (g.id === wager.gid ? 'sel' : '') + '">' + esc(g.nama) + ' (' + g.skor + ')</button>';
+    }).join('');
+    var amt = wagerAmountVal();
+    Array.prototype.forEach.call($('wagerQuick').children, function (b) {
+      b.classList.toggle('sel', parseInt(b.getAttribute('data-q'), 10) === amt);
+    });
+    Array.prototype.forEach.call($('wagerOutcome').children, function (b) {
+      b.classList.toggle('sel', b.getAttribute('data-hasil') === wager.hasil);
+    });
+    var g = find(wager.gid), p = $('wagerPreview');
+    if (!g) { p.textContent = ''; return; }
+    if (isNaN(amt) || !wager.hasil) { p.textContent = 'Pilih nominal dan hasil taruhan untuk melihat pratinjau.'; return; }
+    var delta = wager.hasil === 'BENAR' ? amt : (wager.hasil === 'SALAH' ? -amt : 0);
+    var cls = delta > 0 ? 'pos' : (delta < 0 ? 'neg' : '');
+    p.innerHTML = esc(g.nama) + ': <b>' + g.skor + '</b> → <b class="' + cls + '">' + (g.skor + delta) + '</b> ' +
+      '<span class="' + cls + '">(' + (delta > 0 ? '+' : '') + delta + ')</span>';
+  }
+
+  function validateWager() {
+    var v = $('wagerAmount').value.trim();
+    if (v === '') return 'Nominal taruhan wajib diisi.';
+    if (!/^\d+$/.test(v)) return 'Nominal harus berupa angka bulat.';
+    var n = parseInt(v, 10);
+    if (n <= 0) return 'Nominal harus lebih dari 0.';
+    if (n > MAX_NOMINAL) return 'Nominal terlalu besar.';
+    if (!wager.hasil) return 'Pilih hasil taruhan: BENAR, SALAH, atau BATAL.';
+    return '';
+  }
+
+  function submitWager() {
+    var err = validateWager();
+    $('wagerErr').textContent = err;
+    if (err) return;
+    var g = find(wager.gid), n = wagerAmountVal(), hasil = wager.hasil;
+    var delta = hasil === 'BENAR' ? n : (hasil === 'SALAH' ? -n : 0);
+    var label = hasil === 'BENAR' ? 'BENAR / MENANG' : (hasil === 'SALAH' ? 'SALAH / KALAH' : 'BATAL');
+    var note = $('wagerNote').value.trim();
+    dialog({
+      title: 'Konfirmasi Taruhan',
+      html: '<div class="sum"><b>' + esc(g.nama) + '</b><br>Taruhan: <b>' + n + ' poin</b><br>Hasil: <b>' + label + '</b><br>' +
+        'Skor: ' + g.skor + ' → <b>' + (g.skor + delta) + '</b></div>',
+      okText: 'Proses Taruhan'
+    }).then(function (r) {
+      if (!r.ok) return;
+      $('wagerOk').disabled = true;
+      writeCall('processWager', [pin, g.id, n, hasil, note, newTrx()]).then(function () {
+        closeModal('wagerModal');
+        toast(hasil === 'BATAL' ? 'Taruhan dibatalkan' : (delta > 0 ? '+' : '') + delta + ' POINTS · ' + g.nama,
+          hasil === 'BENAR' ? 'success' : (hasil === 'SALAH' ? 'warn' : 'info'));
+      }).catch(function () { /* sudah ditangani */ }).then(function () { $('wagerOk').disabled = false; });
+    });
+  }
+
+  /* ============================================================
+   *  TIMER
+   * ============================================================ */
+  function timerRemaining() {
+    var t = state.timer; if (!t) return 0;
+    if (t.status === 'RUNNING') return Math.max(0, t.endAt - (Date.now() + state.offset));
+    if (t.status === 'FINISHED') return 0;
+    return t.remainingMs;
+  }
+  function effStatus() {
+    var t = state.timer; if (!t) return 'IDLE';
+    if (t.status === 'RUNNING' && timerRemaining() <= 0) return 'FINISHED';
+    return t.status;
+  }
+
+  function readTimerInputs() {
+    var m = $('tMin').value.trim(), s = $('tSec').value.trim();
+    if (m === '' && s === '') return NaN;
+    if (!/^\d{0,2}$/.test(m) || !/^\d{0,2}$/.test(s)) return NaN;
+    var mm = parseInt(m || '0', 10), ss = parseInt(s || '0', 10);
+    if (ss > 59) return NaN;
+    return mm * 60 + ss;
+  }
+
+  function syncInputs(eff) {
+    if (timerDirty || !state.timer) return;
+    var a = document.activeElement;
+    if (a === $('tMin') || a === $('tSec')) return;
+    var t = state.timer;
+    var ms = (eff === 'FINISHED') ? t.durationMs : (eff === 'RUNNING' ? timerRemaining() : t.remainingMs);
+    var s = Math.round(ms / 1000);
+    $('tMin').value = pad2(Math.floor(s / 60));
+    $('tSec').value = pad2(s % 60);
+  }
+
+  function renderTimerButtons() {
+    var eff = effStatus(), busy = timerBusy;
+    $('tStart').disabled = busy || !(eff === 'IDLE' || eff === 'FINISHED');
+    $('tPause').disabled = busy || eff !== 'RUNNING';
+    $('tResume').disabled = busy || eff !== 'PAUSED';
+    $('tReset').disabled = busy;
+    $('tMinus').disabled = busy;
+    $('tPlus').disabled = busy;
+    $('tSet').disabled = busy || eff === 'RUNNING';
+    var canEdit = (eff === 'IDLE' || eff === 'FINISHED');
+    $('tMin').disabled = !canEdit; $('tSec').disabled = !canEdit;
+    syncInputs(eff);
+    lastEff = eff;
+  }
+
+  function alarm() {
+    sfx.alarm();
+    var fx = $('alarmFx');
+    fx.classList.remove('on'); void fx.offsetWidth; fx.classList.add('on');
+    setTimeout(function () { fx.classList.remove('on'); }, 4200);
+    toast('⏰ WAKTU HABIS!', 'error', 4000);
+  }
+
+  function tickTimer() {
+    var t = state.timer, s = state.settings;
+    if (t) {
+      var rem = timerRemaining(), eff = effStatus();
+      var disp = $('timerDisplay');
+      var txt = fmtMS(rem);
+      if (disp.textContent !== txt) disp.textContent = txt;
+      var cls = 'timer-display ';
+      if (eff === 'RUNNING') cls += rem <= 10000 ? 'running warn' : 'running';
+      else if (eff === 'PAUSED') cls += 'paused';
+      else if (eff === 'FINISHED') cls += 'finished';
+      else cls += 'idle';
+      if (disp.className !== cls) disp.className = cls;
+      var label = { IDLE: 'SIAP', RUNNING: 'BERJALAN', PAUSED: 'DIJEDA', FINISHED: 'WAKTU HABIS' }[eff];
+      if ($('timerState').textContent !== label) $('timerState').textContent = label;
+      if (eff !== lastEff) renderTimerButtons();
+
+      var sec = Math.ceil(rem / 1000);
+      if (eff === 'RUNNING' && sec <= 5 && sec > 0 && sec !== lastTickSec) { lastTickSec = sec; sfx.tick(); }
+      if (eff !== 'RUNNING') lastTickSec = -1;
+
+      if ((t.status === 'RUNNING' || t.status === 'FINISHED') && t.endAt && rem <= 0 && alarmedFor !== t.endAt) {
+        alarmedFor = t.endAt;
+        var late = (Date.now() + state.offset) - t.endAt;
+        if (late < 8000) alarm();
+      }
+    }
+    var mc = $('matchClock');
+    if (s && s.durasiPermainanMenit > 0 && s.status === 'BERJALAN' && s.mulai) {
+      var left = s.mulai + s.durasiPermainanMenit * 60000 - (Date.now() + state.offset);
+      mc.classList.remove('hidden');
+      mc.textContent = left > 0 ? '⏱ Sisa lomba ' + fmtMS(left) : '⏱ Waktu lomba habis';
+      mc.classList.toggle('bad', left <= 0);
+    } else {
+      mc.classList.add('hidden');
+    }
+  }
+
+  function timerCmd(cmd, val) {
+    if (!pin) { openPin(function () { timerCmd(cmd, val); }); return; }
+    if (timerBusy) return;
+    timerBusy = true; renderTimerButtons();
+    var at = Date.now() + state.offset;
+    call('timerCommand', pin, cmd, (val === undefined ? null : val), at).then(function (res) {
+      state.timer = res.timer;
+      timerDirty = false;
+    }).catch(handleError).then(function () {
+      timerBusy = false;
+      renderTimerButtons(); tickTimer();
+    });
+  }
+
+  function timerStart() {
+    var sec = readTimerInputs();
+    if (isNaN(sec) || sec <= 0) { toast('Isi menit dan detik dengan angka (detik 0-59).', 'error'); return; }
+    ac();
+    timerCmd('START', sec);
+  }
+  function timerSet() {
+    var sec = readTimerInputs();
+    if (isNaN(sec)) { toast('Isi menit dan detik dengan angka (detik 0-59).', 'error'); return; }
+    timerCmd('SET', sec);
+  }
+
+  function toggleTimerMode(force) {
+    var app = $('app');
+    var on = (typeof force === 'boolean') ? force : !app.classList.contains('timer-mode');
+    app.classList.toggle('timer-mode', on);
+    if (on) { fsTimerFlag = true; enterFullscreen(true); }
+    else { if (document.fullscreenElement && fsTimerFlag) exitFullscreen(); fsTimerFlag = false; }
+  }
+
+  /* ============================================================
+   *  FULLSCREEN
+   * ============================================================ */
+  function enterFullscreen(silent) {
+    var el = document.documentElement;
+    var fn = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!fn) { if (!silent) toast('Browser tidak mendukung layar penuh. Tekan F11.', 'info', 4000); return; }
+    var p;
+    try { p = fn.call(el); } catch (e) { p = null; }
+    if (p && p.catch) p.catch(function () { if (!silent) toast('Layar penuh diblokir browser. Tekan F11.', 'info', 4000); });
+  }
+  function exitFullscreen() {
+    var fn = document.exitFullscreen || document.webkitExitFullscreen;
+    if (fn && document.fullscreenElement) { try { fn.call(document); } catch (e) { /* abaikan */ } }
+  }
+  function toggleFullscreen() {
+    if (document.fullscreenElement || document.webkitFullscreenElement) exitFullscreen();
+    else enterFullscreen(false);
+  }
+
+  /* ============================================================
+   *  MODAL, DIALOG, PIN
+   * ============================================================ */
+  function openModal(id) { $(id).classList.add('open'); }
+  function closeModal(id) {
+    $(id).classList.remove('open');
+    if (id === 'historyModal') historyOpen = false;
+  }
+
+  function dialog(o) {
+    return new Promise(function (resolve) {
+      $('dlgTitle').textContent = o.title || 'Konfirmasi';
+      $('dlgBody').innerHTML = o.html || esc(o.text || '');
+      var inp = $('dlgInput'), hasInput = (o.input !== undefined);
+      inp.classList.toggle('hidden', !hasInput);
+      if (hasInput) { inp.value = o.input; inp.maxLength = o.maxLength || 40; }
+      var ok = $('dlgOk'), cancel = $('dlgCancel');
+      ok.textContent = o.okText || 'Ya, Lanjutkan';
+      ok.className = 'btn ' + (o.danger ? 'btn-red' : 'btn-gold');
+      function close(v) {
+        ok.onclick = null; cancel.onclick = null; inp.onkeydown = null; dlgCancelFn = null;
+        closeModal('dlg');
+        resolve(v);
+      }
+      dlgCancelFn = function () { close({ ok: false }); };
+      ok.onclick = function () { close({ ok: true, value: inp.value }); };
+      cancel.onclick = dlgCancelFn;
+      inp.onkeydown = function (e) { if (e.key === 'Enter') ok.click(); };
+      openModal('dlg');
+      if (hasInput) setTimeout(function () { inp.focus(); inp.select(); }, 60);
+    });
+  }
+
+  function setLocked(locked) {
+    $('app').classList.toggle('locked', locked);
+    $('btnLock').textContent = locked ? '🔒 Operator' : '🔓 Kunci';
+    if (locked) { pin = ''; }
+  }
+
+  function openPin(then) {
+    pinThen = then || null;
+    $('pinInput').value = ''; $('pinErr').textContent = '';
+    openModal('pinModal');
+    setTimeout(function () { $('pinInput').focus(); }, 60);
+  }
+
+  function submitPin() {
+    var v = $('pinInput').value.trim();
+    if (!v) { $('pinErr').textContent = 'Masukkan PIN.'; return; }
+    $('pinOk').disabled = true;
+    call('verifyPin', v).then(function (res) {
+      pin = v; ssSet('cc_pin', v);
+      setLocked(false);
+      closeModal('pinModal');
+      toast('Mode operator aktif', 'success');
+      if (res.pinDefault) toast('PIN masih bawaan (1234). Segera ganti di Pengaturan.', 'warn', 6000);
+      var t = pinThen; pinThen = null;
+      if (t) t();
+    }).catch(function (err) {
+      $('pinErr').textContent = err.message;
+    }).then(function () { $('pinOk').disabled = false; });
+  }
+
+  /* ============================================================
+   *  RIWAYAT
+   * ============================================================ */
+  function renderHistory() {
+    var rows = state.history || [], tb = $('histBody');
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="empty">Belum ada riwayat penilaian.</td></tr>';
+      return;
+    }
+    tb.innerHTML = rows.map(function (r) {
+      var cls = r.nominal > 0 ? 'pos' : (r.nominal < 0 ? 'neg' : 'zero');
+      return '<tr><td>' + esc(r.waktu) + '</td><td>' + esc(r.kelompok) + '</td><td>' + esc(r.jenis) + '</td>' +
+        '<td class="num ' + cls + '">' + (r.nominal > 0 ? '+' : '') + r.nominal + '</td>' +
+        '<td class="num">' + r.sebelum + '</td><td class="num">' + r.sesudah + '</td><td>' + esc(r.ket) + '</td></tr>';
+    }).join('');
+  }
+
+  function openHistory() {
+    historyOpen = true;
+    $('histBody').innerHTML = '<tr><td colspan="7" class="empty">Memuat…</td></tr>';
+    openModal('historyModal');
+    loadHistory();
+  }
+  function loadHistory() {
+    call('getState', true).then(function (res) {
+      state.history = res.history || [];
+      renderHistory();
+    }).catch(function (err) { toast(err.message, 'error'); });
+  }
+
+  /* ============================================================
+   *  PENGATURAN
+   * ============================================================ */
+  function openSettings() {
+    var s = state.settings || {};
+    $('setMatch').value = s.namaPertandingan || '';
+    state.groups.forEach(function (g, i) {
+      $('setName' + (i + 1)).value = g.nama;
+      $('setInit' + (i + 1)).value = (s.skorAwal && s.skorAwal[g.id]) || 0;
+    });
+    var ts = s.waktuTimerDetik || 0;
+    $('setTMin').value = Math.floor(ts / 60); $('setTSec').value = ts % 60;
+    $('setDur').value = s.durasiPermainanMenit || 0;
+    $('setSound').checked = !!s.suara;
+    $('pinOld').value = ''; $('pinNew').value = ''; $('pinNew2').value = '';
+    openModal('settingsModal');
+  }
+
+  function intVal(id) {
+    var v = $(id).value.trim();
+    return /^-?\d+$/.test(v) ? parseInt(v, 10) : NaN;
+  }
+
+  function collectInitScores() {
+    var o = {};
+    for (var i = 1; i <= 3; i++) {
+      var n = intVal('setInit' + i);
+      if (isNaN(n) || Math.abs(n) > MAX_NOMINAL) return null;
+      o[GROUP_IDS[i - 1]] = n;
+    }
+    return o;
+  }
+
+  function collectSettings() {
+    var d = { nama: {}, skorAwal: {}, namaPertandingan: $('setMatch').value.trim(), suara: $('setSound').checked };
+    if (!d.namaPertandingan) return { err: 'Nama pertandingan wajib diisi.' };
+    for (var i = 1; i <= 3; i++) {
+      var nm = $('setName' + i).value.trim();
+      if (!nm) return { err: 'Nama Kelompok ' + i + ' wajib diisi.' };
+      d.nama[GROUP_IDS[i - 1]] = nm;
+    }
+    var init = collectInitScores();
+    if (!init) return { err: 'Skor awal harus berupa angka bulat.' };
+    d.skorAwal = init;
+    var m = intVal('setTMin'), s = intVal('setTSec');
+    if (isNaN(m) || isNaN(s) || m < 0 || m > 99 || s < 0 || s > 59) return { err: 'Waktu timer: menit 0-99, detik 0-59.' };
+    d.waktuTimerDetik = m * 60 + s;
+    var dur = intVal('setDur');
+    if (isNaN(dur) || dur < 0 || dur > 600) return { err: 'Durasi permainan harus 0-600 menit.' };
+    d.durasiPermainanMenit = dur;
+    return { data: d };
+  }
+
+  function saveSettings() {
+    var c = collectSettings();
+    if (c.err) { toast(c.err, 'error'); return; }
+    writeCall('saveSettings', [pin, c.data], 'Pengaturan disimpan').catch(function () {});
+  }
+
+  function applyInit() {
+    var init = collectInitScores();
+    if (!init) { toast('Skor awal harus berupa angka bulat.', 'error'); return; }
+    dialog({ title: 'Terapkan Skor Awal', text: 'Skor semua kelompok akan diubah menjadi skor awal yang diisi. Lanjutkan?', okText: 'Terapkan' })
+      .then(function (r) {
+        if (r.ok) writeCall('applyInitialScores', [pin, init], 'Skor awal diterapkan').catch(function () {});
+      });
+  }
+
+  function changePin() {
+    var o = $('pinOld').value.trim(), n = $('pinNew').value.trim(), n2 = $('pinNew2').value.trim();
+    if (!o) { toast('Isi PIN lama.', 'error'); return; }
+    if (!/^\d{4,8}$/.test(n)) { toast('PIN baru harus 4-8 digit angka.', 'error'); return; }
+    if (n !== n2) { toast('Ulangi PIN baru dengan benar.', 'error'); return; }
+    writeCall('changePin', [o, n], 'PIN berhasil diganti').then(function () {
+      pin = n; ssSet('cc_pin', n);
+      $('pinOld').value = ''; $('pinNew').value = ''; $('pinNew2').value = '';
+    }).catch(function () {});
+  }
+
+  function dangerAction(fn, title, text, okText, successMsg, closeSettings) {
+    dialog({ title: title, text: text, okText: okText, danger: true }).then(function (r) {
+      if (!r.ok) return;
+      writeCall(fn, [pin], successMsg).then(function () {
+        if (closeSettings) closeModal('settingsModal');
+      }).catch(function () {});
+    });
+  }
+
+  /* ============================================================
+   *  PEMASANGAN EVENT
+   * ============================================================ */
+  function bindEvents() {
+    // Kartu kelompok
+    $('board').addEventListener('click', function (ev) {
+      var btn = ev.target.closest ? ev.target.closest('button') : null;
+      if (!btn) return;
+      var card = btn.closest('.card'); if (!card) return;
+      var gid = card.getAttribute('data-id');
+      if (btn.hasAttribute('data-delta')) doDelta(gid, parseInt(btn.getAttribute('data-delta'), 10));
+      else if (btn.hasAttribute('data-wager')) openWager(gid);
+      else if (btn.hasAttribute('data-rename')) renameGroup(gid);
+    });
+
+    // Toolbar
+    $('btnSound').onclick = toggleSound;
+    $('btnTimerSound').onclick = toggleSound;
+    $('btnHistory').onclick = openHistory;
+    $('histRefresh').onclick = loadHistory;
+    $('btnSettings').onclick = openSettings;
+    $('btnFull').onclick = toggleFullscreen;
+    $('btnTimerMode').onclick = function () { toggleTimerMode(); };
+    $('btnTimerExit').onclick = function () { toggleTimerMode(false); };
+    $('btnLock').onclick = function () {
+      if (pin) { setLocked(true); ssDel('cc_pin'); toast('Kontrol dikunci', 'info', 1500); }
+      else openPin();
+    };
+
+    // Tombol tutup modal
+    Array.prototype.forEach.call(document.querySelectorAll('[data-close]'), function (b) {
+      b.addEventListener('click', function () { closeModal(b.getAttribute('data-close')); });
+    });
+
+    // PIN
+    $('pinOk').onclick = submitPin;
+    $('pinInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') submitPin(); });
+
+    // Timer
+    $('tStart').onclick = timerStart;
+    $('tSet').onclick = timerSet;
+    $('tPause').onclick = function () { timerCmd('PAUSE'); };
+    $('tResume').onclick = function () { ac(); timerCmd('RESUME'); };
+    $('tReset').onclick = function () { timerCmd('RESET'); };
+    $('tMinus').onclick = function () { timerCmd('ADJUST', -10); };
+    $('tPlus').onclick = function () { timerCmd('ADJUST', 10); };
+    ['tMin', 'tSec'].forEach(function (id) {
+      $(id).addEventListener('input', function () {
+        this.value = this.value.replace(/[^0-9]/g, '');
+        timerDirty = true;
+      });
+    });
+
+    // Taruhan
+    var quick = '';
+    QUICK_WAGER.forEach(function (q) { quick += '<button type="button" data-q="' + q + '">' + q + '</button>'; });
+    $('wagerQuick').innerHTML = quick;
+    $('wagerQuick').addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b) return;
+      $('wagerAmount').value = b.getAttribute('data-q');
+      $('wagerErr').textContent = ''; renderWager();
+    });
+    $('wagerGroups').addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b) return;
+      wager.gid = b.getAttribute('data-gid'); renderWager();
+    });
+    $('wagerOutcome').addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b) return;
+      wager.hasil = b.getAttribute('data-hasil');
+      $('wagerErr').textContent = ''; renderWager();
+    });
+    $('wagerAmount').addEventListener('input', function () {
+      this.value = this.value.replace(/[^0-9]/g, '');
+      $('wagerErr').textContent = ''; renderWager();
+    });
+    $('wagerOk').onclick = submitWager;
+
+    // Pengaturan
+    $('btnSaveSettings').onclick = saveSettings;
+    $('btnApplyInit').onclick = applyInit;
+    $('btnChangePin').onclick = changePin;
+    $('btnResetScores').onclick = function () {
+      dangerAction('resetScores', 'Reset Semua Skor', 'Seluruh skor kelompok akan diubah menjadi 0. Tindakan ini dicatat di riwayat. Lanjutkan?', 'Ya, Reset Skor', 'Seluruh skor direset ke 0', false);
+    };
+    $('btnEndMatch').onclick = function () {
+      dangerAction('endMatch', 'Akhiri Pertandingan', 'Pertandingan akan dinyatakan selesai dan penilaian dikunci. Lanjutkan?', 'Ya, Akhiri', 'Pertandingan diakhiri', true);
+    };
+    $('btnNewMatch').onclick = function () {
+      dangerAction('newMatch', 'Mulai Pertandingan Baru', 'Skor semua kelompok kembali ke skor awal, timer direset, dan pertandingan dibuka kembali. Riwayat lama tetap tersimpan. Lanjutkan?', 'Ya, Mulai Baru', 'Pertandingan baru dimulai', true);
+    };
+
+    // Klik pada latar modal menutup modal (kecuali dialog konfirmasi)
+    ['historyModal', 'settingsModal', 'wagerModal', 'pinModal'].forEach(function (id) {
+      $(id).addEventListener('mousedown', function (e) { if (e.target === $(id)) closeModal(id); });
+    });
+
+    // Tombol Escape
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      if ($('dlg').classList.contains('open') && dlgCancelFn) { dlgCancelFn(); return; }
+      var ids = ['pinModal', 'wagerModal', 'settingsModal', 'historyModal'];
+      for (var i = 0; i < ids.length; i++) {
+        if ($(ids[i]).classList.contains('open')) { closeModal(ids[i]); return; }
+      }
+      if ($('app').classList.contains('timer-mode')) toggleTimerMode(false);
+    });
+
+    // Buka kunci audio pada interaksi pertama
+    document.addEventListener('click', function () { ac(); }, { passive: true });
+
+    document.addEventListener('fullscreenchange', function () {
+      var on = !!document.fullscreenElement;
+      $('btnFull').textContent = on ? '⛶ Keluar Layar Penuh' : '⛶ Layar Penuh';
+      if (!on && fsTimerFlag && $('app').classList.contains('timer-mode')) toggleTimerMode(false);
+    });
+  }
+
+  /* ============================================================
+   *  INISIALISASI
+   * ============================================================ */
+  function init() {
+    buildCards();
+    bindEvents();
+    updateSoundButtons();
+    renderWager();
+
+    if (VIEW_ONLY) {
+      $('app').classList.add('view-only');
+    } else {
+      setLocked(true);
+      var saved = ssGet('cc_pin');
+      if (saved) {
+        call('verifyPin', saved).then(function () { pin = saved; setLocked(false); })
+          .catch(function () { ssDel('cc_pin'); });
+      }
+    }
+
+    refresh();
+    setInterval(refresh, POLL_MS);
+    setInterval(tickTimer, 200);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
